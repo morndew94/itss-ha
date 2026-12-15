@@ -115,6 +115,20 @@ class ScadaDatabase:
             )
             # 방 필터 없는 시간순 조회/보존기간 삭제용 인덱스
             conn.execute("CREATE INDEX IF NOT EXISTS idx_cycles_time ON cycles (execution_started_at)")
+            # v2.9.2 도시가스 누적 계량값 판독 (변화 시 + 30분 하트비트, reset=새 기준점)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gas_readings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    entity TEXT NOT NULL,
+                    ts TEXT NOT NULL,
+                    value REAL NOT NULL,
+                    reset INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'POLL'
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_gas_entity_ts ON gas_readings (entity, ts)")
 
             # 기존 DB 안전 마이그레이션
             cols = {r[1] for r in conn.execute("PRAGMA table_info(rooms)").fetchall()}
@@ -455,3 +469,54 @@ class ScadaDatabase:
     def count_cycles(self) -> int:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM cycles").fetchone()[0])
+
+    # --- Gas readings (v2.9.2) ---
+    def add_gas_readings(self, entity: str, rows: list[tuple[str, float, bool, str]]) -> int:
+        """rows: (ts KST ISO, 누적값, reset, source)."""
+        if not rows:
+            return 0
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT INTO gas_readings (entity, ts, value, reset, source) VALUES (?, ?, ?, ?, ?)",
+                [(entity, ts, round(float(v), 4), 1 if reset else 0, src) for ts, v, reset, src in rows],
+            )
+        return len(rows)
+
+    def gas_readings_since(self, entity: str, since_iso: str) -> list[tuple[str, float, bool]]:
+        """since_iso 직전 1건(기간 시작 기준값) + 이후 전체 (오래된 순)."""
+        with self._connect() as conn:
+            prev = conn.execute(
+                "SELECT ts, value, reset FROM gas_readings WHERE entity = ? AND ts < ? ORDER BY ts DESC, id DESC LIMIT 1",
+                (entity, since_iso),
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT ts, value, reset FROM gas_readings WHERE entity = ? AND ts >= ? ORDER BY ts ASC, id ASC",
+                (entity, since_iso),
+            ).fetchall()
+        out = [(r["ts"], float(r["value"]), bool(r["reset"])) for r in rows]
+        if prev is not None:
+            out.insert(0, (prev["ts"], float(prev["value"]), bool(prev["reset"])))
+        return out
+
+    def gas_reading_bounds(self, entity: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM gas_readings WHERE entity = ?",
+                (entity,),
+            ).fetchone()
+        return {"count": int(row["n"] or 0), "firstAt": row["first_ts"], "lastAt": row["last_ts"]}
+
+    def prune_gas_readings(self, thin_before_iso: str, delete_before_iso: str) -> tuple[int, int]:
+        """오래된 판독 정리: delete_before 이전 삭제, thin_before 이전은 시간당 마지막 1건 + reset 행만 유지."""
+        with self._connect() as conn:
+            deleted = conn.execute("DELETE FROM gas_readings WHERE ts < ?", (delete_before_iso,)).rowcount
+            thinned = conn.execute(
+                """
+                DELETE FROM gas_readings
+                WHERE ts < ? AND reset = 0 AND id NOT IN (
+                    SELECT MAX(id) FROM gas_readings WHERE ts < ? GROUP BY entity, substr(ts, 1, 13)
+                )
+                """,
+                (thin_before_iso, thin_before_iso),
+            ).rowcount
+        return int(deleted or 0), int(thinned or 0)

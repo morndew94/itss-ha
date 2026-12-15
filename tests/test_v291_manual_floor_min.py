@@ -23,6 +23,14 @@ from test_v291_external_boost import ENT, FOLLOWER, INDEP, LEADER, _cycle, _hous
 @pytest.fixture(autouse=True)
 def _fast_dispatch(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(main_mod, "DEFAULT_RECHECK_DELAY_SEC", 0.0)
+    # 외기 없음(NoWeather) 시 ATMOS 시간대 폴백이 11~16시 KST 에 목표 -0.05°C(실내 21.1°C 가 상한 도달 ->
+    # GROUP_MEMBER_WARM_SKIP), 1회 최대 가동 8분(8분 가동 시나리오가 P000_MAX_RUN_CUTOFF)으로 바뀌어
+    # 실행 시각에 따라 실패하므로, 시간대와 무관한 값(offset 0, 최대 가동 10분)으로 고정
+    monkeypatch.setattr(main_mod.AtmosProtocol, "compute_offset", lambda self, *a, **k: 0.0)
+    monkeypatch.setattr(
+        main_mod.AtmosProtocol, "compute_max_run_minutes",
+        lambda self, *a, hard_cap_min=15.0, **k: min(max(3.0, min(15.0, float(hard_cap_min))), 10.0),
+    )
 
 
 def _ago(minutes: float) -> str:

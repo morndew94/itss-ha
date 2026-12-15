@@ -260,6 +260,11 @@ class FallbackWeatherProvider:
         self.location = location or "서울"
         self.gemini = gemini_client or (GoogleWeatherClient(gemini_api_key, self.location) if gemini_api_key else None)
         self.open_meteo = open_meteo_client or OpenMeteoWeatherClient(self.location)
+        # v2.9.3: UI "Google API 사용" 체크 해제 시 Gemini 폴백 호출 차단 (Open-Meteo 는 유지)
+        self.gemini_enabled = True
+
+    def set_gemini_enabled(self, enabled: bool) -> None:
+        self.gemini_enabled = bool(enabled)
 
     def set_location(self, location: str) -> None:
         clean = location.strip() or "서울"
@@ -269,11 +274,11 @@ class FallbackWeatherProvider:
         self.open_meteo.set_location(clean)
 
     def get_weather(self, now_epoch: float | None = None) -> WeatherSnapshot:
-        """Try Open-Meteo first, then Gemini Search Grounding (if configured)."""
+        """Try Open-Meteo first, then Gemini Search Grounding (if configured and enabled)."""
         om = self.open_meteo.get_weather(now_epoch=now_epoch)
         if om.outdoor_temp_c is not None:
             return om
-        if self.gemini is not None:
+        if self.gemini is not None and self.gemini_enabled:
             g = self.gemini.get_weather(now_epoch=now_epoch)
             if g.outdoor_temp_c is not None:
                 return g

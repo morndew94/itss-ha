@@ -108,7 +108,7 @@ def _fmt(v: Any, nd: int = 1, unit: str = "") -> str:
         return str(v)
 
 
-def format_daily_report_text(ctx: dict[str, Any], ai_text: str | None) -> str:
+def format_daily_report_text(ctx: dict[str, Any], ai_text: str | None, ai_status: str | None = None) -> str:
     """결정론적 24시간 요약 + (있으면) Gemini 분석을 알림용 일반 텍스트로 구성."""
     k = ctx.get("kpis") or {}
     b = ctx.get("boiler") or {}
@@ -122,6 +122,17 @@ def format_daily_report_text(ctx: dict[str, Any], ai_text: str | None) -> str:
         f" · 안전 개입 {k.get('safetyInterventions', 0)}회",
         "🏠 방별 평균 실내 / 실효 목표 / 추움(목표-0.3°C 미만) 비율 / 가동",
     ]
+    g = ctx.get("gas")
+    if g and g.get("last24hM3") is not None:
+        unit = g.get("unit") or "m³"
+        gas_line = f"⛽ 도시가스 24시간 {_fmt(g['last24hM3'], 2, unit)}" + (" (추정)" if g.get("last24hEstimated") else "")
+        if g.get("yesterdayM3") is not None:
+            gas_line += f" · 어제 {_fmt(g['yesterdayM3'], 2, unit)}"
+        if g.get("thisMonthM3") is not None:
+            gas_line += f" · 이번 달({g.get('thisMonthLabel')}) {_fmt(g['thisMonthM3'], 1, unit)}"
+        if g.get("m3PerHeatingHour") is not None:
+            gas_line += f" · 보일러 1시간당 {_fmt(g['m3PerHeatingHour'], 2, unit)}(온수·조리 포함)"
+        lines.insert(2, gas_line)
     for name, r in (ctx.get("rooms") or {}).items():
         lines.append(
             f"- {name}: {_fmt(r.get('avgRoomC'))}°C / {_fmt(r.get('avgEffTargetC'))}°C"
@@ -154,6 +165,8 @@ def format_daily_report_text(ctx: dict[str, Any], ai_text: str | None) -> str:
     if ai_text:
         lines.append("🤖 Gemini 분석 (자문, 자동 적용 안 함)")
         lines.append(ai_text.strip())
+    elif ai_status == "DISABLED":
+        lines.append("(Gemini 분석 없음: UI 에서 Google API 사용 꺼짐 — 요약만 발송)")
     else:
         lines.append("(Gemini 분석 없음: API 키 미설정 또는 호출 실패 — 요약만 발송)")
     return "\n".join(lines)
@@ -235,7 +248,8 @@ class GeminiThermalAdvisor:
             "너는 한국 아파트 온수 바닥난방(방별 온도조절기, 보일러 1대) 제어 시스템 I.T.S.S. 의 자문 엔지니어다.\n"
             "아래 JSON 은 지난 24시간 기록 요약이다. 항목 의미: rooms=방별 통계(coldPct=목표보다 0.3°C 넘게 낮은 시간 비율), "
             "userHeatRequests=사용자가 월패드 또는 수동으로 난방을 켠 기록(추웠다는 신호), "
-            "comfortSuggestions=로컬 쾌적 학습이 낸 설정 제안, roomConfig.sensorOffsetC=실내 센서 보정값.\n"
+            "comfortSuggestions=로컬 쾌적 학습이 낸 설정 제안, roomConfig.sensorOffsetC=실내 센서 보정값, "
+            "gas=도시가스 계량 사용량(m3, 난방 외 온수·조리 포함, m3PerHeatingHour=24시간 사용량/보일러 가동 시간).\n"
             f"{json.dumps(ctx, ensure_ascii=False)}\n\n"
             "다음 형식으로 한국어 일반 텍스트(마크다운 기호 *, #, ** 금지) 최대 8줄로 답하라.\n"
             "1) 한 줄 총평\n"

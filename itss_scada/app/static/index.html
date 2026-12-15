@@ -392,6 +392,22 @@
       width: 100%;
     }
 
+    .form-grid .chk {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: inherit;
+      margin: 0;
+      min-height: 30px;
+      cursor: pointer;
+    }
+
+    .form-grid .chk input[type="checkbox"] {
+      width: auto;
+      margin: 0;
+    }
+
     canvas#tempChart {
       width: 100%;
       height: 240px;
@@ -410,6 +426,38 @@
       color: #e2e8f0;
       display: none;
       margin-top: 10px;
+    }
+
+    /* v2.9.2 도시가스 사용량 */
+    .gas-hist {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 12px;
+      margin-top: 8px;
+    }
+
+    .gas-hist h3 {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 6px;
+      font-weight: 600;
+    }
+
+    .gas-bar {
+      height: 8px;
+      border-radius: 4px;
+      background: #f97316;
+      min-width: 2px;
+    }
+
+    .gas-bar.est {
+      background: repeating-linear-gradient(45deg, #f97316, #f97316 4px, #7c2d12 4px, #7c2d12 8px);
+    }
+
+    .metric .sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
     }
   </style>
 </head>
@@ -569,6 +617,38 @@
       <div id="reportBox" class="msg-box"></div>
     </section>
 
+    <!-- v2.9.2 City Gas Usage (cumulative meter) -->
+    <section class="panel">
+      <h2>
+        <span>도시가스 사용량 · 일간 / 주간 / 월간(기준일) <span id="gasInfo"
+            style="font-size:11px;color:var(--muted);font-weight:400;"></span></span>
+        <div style="display:flex;gap:8px;">
+          <button onclick="sampleGasNow()">지금 판독</button>
+          <button onclick="backfillGas()">HA 이력 가져오기</button>
+        </div>
+      </h2>
+      <div id="gasWarn" class="msg-box" style="margin:0 0 10px;"></div>
+      <div class="kpi-grid" id="gasGrid"></div>
+      <div class="gas-hist">
+        <div>
+          <h3>일별 (최근 14일)</h3>
+          <table><tbody id="gasDaily"></tbody></table>
+        </div>
+        <div>
+          <h3>주별 (최근 8주)</h3>
+          <table><tbody id="gasWeekly"></tbody></table>
+        </div>
+        <div>
+          <h3>월별 (기준일 ~ 다음 기준일 전날, 최근 12개)</h3>
+          <table><tbody id="gasMonthly"></tbody></table>
+        </div>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6;">
+        계량값 증가분 합계(난방·온수·조리 포함). 판독 사이 사용량은 시간 비율로 기간 경계에 나눕니다.
+        빗금 막대/「추정」= 판독 공백 3시간 이상 또는 기록이 기간 중간부터 시작. 값 감소·급증은 3회 연속 확인 후 새 기준점으로 처리(사용량 제외).
+      </div>
+    </section>
+
     <!-- Learned Thermal Lag & Residual Dynamics Panel -->
     <section class="panel">
       <h2>
@@ -654,6 +734,9 @@
         <div><label>월패드·외부 자동화로 켜면 유지 (분, 0=즉시 되돌림)</label><input id="extBoostMin" type="number" min="0" max="60" value="15" /></div>
         <div><label>ITSS 수동 ON 1회 최대 (분, 경과 시 자동 복귀)</label><input id="manualHeatMax" type="number" min="5" max="60" value="15" /></div>
         <div><label>바닥 최저 온도 (°C, 0=사용 안 함 · 방3/방2 바닥 기준)</label><input id="floorMinC" type="number" min="0" max="23" step="0.5" value="0" /></div>
+        <div><label>Google API (Gemini) <span id="googleApiHint"></span></label>
+          <label class="chk" title="끄면 외기 Gemini 폴백과 일일 리포트 Gemini 분석을 호출하지 않습니다 (Open-Meteo·리포트 요약은 유지)">
+            <input id="googleApiEnabled" type="checkbox" checked onchange="this.dataset.dirty='1'" /> 사용 (외기 폴백·리포트 분석)</label></div>
         <div><label>Gemini 일일 리포트 자동 발송</label><select id="dailyReportEnabled">
             <option value="true">발송 (텔레그램/HA 알림)</option>
             <option value="false">발송 안 함</option>
@@ -664,6 +747,17 @@
         <div><label>마스터 바닥 온도 센서</label><select id="masterFloorSel"></select></div>
         <div><label>외기 센서 (네이버 날씨 등)</label><select id="outdoorTempSel"></select></div>
         <div><label>외기 오류 시 API 지역명</label><input id="weatherLoc" placeholder="예: 서울, 수원, 분당" value="서울" /></div>
+        <div><label>도시가스 사용량 센서 (누적 계량값, 예: sensor.kocom_gas_usage)</label><select id="gasUsageSel"></select></div>
+        <div><label>월 사용량 기준일 (검침일, 1~31 · 말일 초과 시 말일)</label><input id="gasBillingDay" type="number" min="1" max="31" value="1" /></div>
+        <div><label>주간 사용량 시작 요일</label><select id="gasWeekStart">
+            <option value="0">월요일</option>
+            <option value="1">화요일</option>
+            <option value="2">수요일</option>
+            <option value="3">목요일</option>
+            <option value="4">금요일</option>
+            <option value="5">토요일</option>
+            <option value="6">일요일</option>
+          </select></div>
         <div><button class="primary" style="width:100%" onclick="saveSwingSettings()">설정 저장</button></div>
       </div>
     </section>
@@ -805,6 +899,11 @@
         currentSettings.masterFloorEntity || "", tempLabel);
       fillSelect(document.getElementById("outdoorTempSel"), optionHtml("", "-- 미지정 (Open-Meteo/Gemini 폴백) --"),
         temps, currentSettings.outdoorTempEntity || "", tempLabel);
+      // 가스 후보: device_class=gas · 단위 m³ · 이름에 gas 포함 (없으면 전체 센서)
+      const allSensors = cachedEntities.sensors || [];
+      const gasCands = allSensors.filter(s => s.deviceClass === "gas" || /m³|m3/i.test(s.unit || "") || /gas/i.test(s.entityId));
+      fillSelect(document.getElementById("gasUsageSel"), optionHtml("", "-- 사용 안 함 --"),
+        gasCands.length ? gasCands : allSensors, currentSettings.gasUsageEntity || "", tempLabel);
     }
 
     function setIfIdle(id, value) {
@@ -848,6 +947,10 @@
       setIfIdle("extBoostMin", currentSettings.externalBoostMin ?? 15);
       setIfIdle("manualHeatMax", currentSettings.manualHeatMaxMin ?? 15);
       setIfIdle("floorMinC", currentSettings.floorMinC ?? 0);
+      // 체크박스: 사용자가 바꾼 뒤 저장 전이면(dirty) 폴링으로 되돌리지 않음
+      const gApi = document.getElementById("googleApiEnabled");
+      if (!gApi.dataset.dirty) gApi.checked = currentSettings.googleApiEnabled !== false;
+      document.getElementById("googleApiHint").textContent = status.googleApiKeyConfigured ? "" : "· API 키 미설정";
       setIfIdle("dailyReportEnabled", currentSettings.dailyReportEnabled === false ? "false" : "true");
       setIfIdle("dailyReportHour", currentSettings.dailyReportHour ?? 8);
       setIfIdle("gasRate", currentSettings.gasKrwPerHour);
@@ -859,6 +962,10 @@
       if (mfSel.options.length > 1 && document.activeElement !== mfSel) mfSel.value = currentSettings.masterFloorEntity || "";
       const outSel = document.getElementById("outdoorTempSel");
       if (outSel.options.length > 1 && document.activeElement !== outSel) outSel.value = currentSettings.outdoorTempEntity || "";
+      setIfIdle("gasBillingDay", currentSettings.gasBillingDay ?? 1);
+      setIfIdle("gasWeekStart", String(currentSettings.gasWeekStart ?? 0));
+      const gasSel = document.getElementById("gasUsageSel");
+      if (gasSel.options.length > 1 && document.activeElement !== gasSel) gasSel.value = currentSettings.gasUsageEntity || "";
 
       ["AUTO_ALL", "AWAY", "SLEEP", "PREHEAT", "ALL_OFF"].forEach(p => {
         const btn = document.getElementById(`pre_${p}`);
@@ -894,6 +1001,8 @@
       renderRooms(status.rooms, status.liveByRoom || {}, status.latestByRoom || {},
         (status.suggestedFloorOffsets || {}).offsets || {});
       renderKpis(status.kpis || {}, status.boilerStats, status.statsCoverageHours);
+      renderGas(status.gas || {});
+      loadGasHistory().catch(() => { });
       renderComfort(status.comfort || {}, status.rooms);
       const calRef = document.getElementById("calRef");
       if (document.activeElement !== calRef) {
@@ -1156,6 +1265,113 @@
   `;
     }
 
+    // ---------------------------------------------------------------- v2.9.2 도시가스 사용량
+    const GAS_STATUS_KO = {
+      NOT_SET: "도시가스 센서가 설정되지 않았습니다. 아래 설정에서 sensor.kocom_gas_usage 등 누적 계량값 센서를 선택해 주세요.",
+      NOT_READ: "아직 판독 전입니다 (제어 주기마다 판독). [지금 판독]으로 바로 확인할 수 있습니다.",
+      NO_DATA: "HA 에서 센서를 찾지 못했습니다. 엔티티 ID 가 맞는지 확인해 주세요.",
+      UNAVAILABLE: "센서 상태가 unavailable/unknown 입니다 (월패드 연동 상태 확인).",
+      NOT_NUMERIC: "센서 값이 숫자가 아닙니다.",
+    };
+
+    function gasVal(p, unit, digits = 2) {
+      if (!p || p.usage == null) return "--";
+      return `${fmtNum(p.usage, digits)}<span style="font-size:12px;font-weight:400;"> ${esc(unit)}</span>`;
+    }
+
+    function gasFlags(p) {
+      if (!p || p.usage == null) return "";
+      const f = [];
+      if (p.partial) f.push("기록 중간 시작");
+      else if (p.estimated) f.push("추정");
+      return f.length ? ` <span class="badge warn">${esc(f.join(" · "))}</span>` : "";
+    }
+
+    function renderGas(g) {
+      const unit = g.unit || "m³";
+      const live = g.live || {};
+      const info = document.getElementById("gasInfo");
+      info.textContent = g.entity
+        ? `(${g.entity} · 월 기준일 ${g.billingDay}일 · 주 시작 ${g.weekStartLabel || "월"}요일 · 판독 ${g.readings?.count ?? 0}건)`
+        : "(센서 미설정)";
+      const warns = [];
+      const st = g.entity ? live.status : "NOT_SET";
+      if (st && st !== "OK" && GAS_STATUS_KO[st]) warns.push(`⚠ ${GAS_STATUS_KO[st]}`);
+      if (live.warning) warns.push(`⚠ ${live.warning}`);
+      if (g.pending) warns.push(`⏳ 계량값 ${g.pending.dir === "DOWN" ? "감소" : "급증"} 감지 — 연속 확인 중 (${g.pending.count}회)`);
+      if (g.lastReset) warns.push(`ℹ 기준점 재설정 ${g.lastReset.at}: ${g.lastReset.from} → ${g.lastReset.to} ${unit} (사용량 제외)`);
+      const bf = g.backfill;
+      if (bf && bf.status === "ERROR") warns.push(`⚠ HA 이력 가져오기 실패: ${bf.error || ""}`);
+      const wb = document.getElementById("gasWarn");
+      wb.style.display = warns.length ? "block" : "none";
+      wb.textContent = warns.join("\n");
+
+      if (!g.entity) {
+        document.getElementById("gasGrid").innerHTML = "";
+        return;
+      }
+      const m = g.thisMonth || {};
+      const sub = p => p ? `<div class="sub">${esc(p.label || "")}${gasFlags(p)}</div>` : "";
+      const avg = p => (p && p.dailyAvg != null) ? `<div class="sub">일평균 ${fmtNum(p.dailyAvg, 2)} ${esc(unit)}</div>` : "";
+      document.getElementById("gasGrid").innerHTML = `
+    <div class="metric"><label>오늘 (진행 중)</label><div class="val">${gasVal(g.today, unit)}</div>${sub(g.today)}</div>
+    <div class="metric"><label>어제</label><div class="val">${gasVal(g.yesterday, unit)}</div>${sub(g.yesterday)}</div>
+    <div class="metric"><label>이번 주</label><div class="val">${gasVal(g.thisWeek, unit)}</div>${sub(g.thisWeek)}${avg(g.thisWeek)}</div>
+    <div class="metric"><label>지난 주</label><div class="val">${gasVal(g.lastWeek, unit)}</div>${sub(g.lastWeek)}${avg(g.lastWeek)}</div>
+    <div class="metric"><label>이번 달 (기준일 ${esc(g.billingDay)}일~)</label><div class="val">${gasVal(m, unit, 1)}</div>${sub(m)}${avg(m)}${m.projected != null ? `<div class="sub">현재 일평균 기준 예상 ${fmtNum(m.projected, 1)} ${esc(unit)}</div>` : ""}</div>
+    <div class="metric"><label>지난 달</label><div class="val">${gasVal(g.lastMonth, unit, 1)}</div>${sub(g.lastMonth)}</div>
+    <div class="metric"><label>현재 계량값</label><div class="val" style="font-size:16px;">${g.lastValue != null ? `${esc(g.lastValue)} ${esc(unit)}` : "--"}</div><div class="sub">${esc(g.lastValueAt || "")}</div></div>
+  `;
+    }
+
+    function renderGasTable(id, list, unit, digits) {
+      const body = document.getElementById(id);
+      const vals = list.map(p => p.usage).filter(v => v != null);
+      const max = Math.max(...vals, 0.001);
+      body.innerHTML = list.slice().reverse().map(p => {
+        const w = p.usage != null ? Math.max(1, Math.round((p.usage / max) * 100)) : 0;
+        return `<tr>
+          <td style="white-space:nowrap;">${esc(p.label)}${p.inProgress ? " <span style=\"color:var(--muted);\">(진행)</span>" : ""}</td>
+          <td style="width:45%;">${p.usage != null ? `<div class="gas-bar${p.estimated || p.partial ? " est" : ""}" style="width:${w}%;"></div>` : ""}</td>
+          <td style="text-align:right;white-space:nowrap;">${p.usage != null ? `${fmtNum(p.usage, digits)} ${esc(unit)}` : "--"}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    async function loadGasHistory() {
+      if (!currentSettings.gasUsageEntity) {
+        ["gasDaily", "gasWeekly", "gasMonthly"].forEach(id => { document.getElementById(id).innerHTML = ""; });
+        return;
+      }
+      const h = await api("/gas/usage?days=14&weeks=8&months=12");
+      const unit = h.summary?.unit || "m³";
+      renderGasTable("gasDaily", h.daily || [], unit, 2);
+      renderGasTable("gasWeekly", h.weekly || [], unit, 2);
+      renderGasTable("gasMonthly", h.monthly || [], unit, 1);
+    }
+
+    function sampleGasNow() {
+      return guarded(async () => {
+        const r = await api("/gas/sample", { method: "POST" });
+        const lv = r.live || {};
+        showMsg(lv.status === "OK"
+          ? `도시가스 판독: ${lv.value} ${lv.unit || ""} (${lv.entity})`
+          : `도시가스 판독 실패: ${GAS_STATUS_KO[lv.status] || lv.status}`);
+        await refresh();
+      });
+    }
+
+    function backfillGas() {
+      return guarded(async () => {
+        const r = await api("/gas/backfill", { method: "POST" });
+        const b = r.result || {};
+        showMsg(b.status === "OK"
+          ? `HA 이력 ${b.rows}건을 가져왔습니다 (${b.fromAt} ~ ${b.toAt}).`
+          : `HA 이력 가져오기: ${b.status}${b.error ? ` (${b.error})` : ""} — HA recorder 보존 기간(기본 10일) 안의 이력만 가져올 수 있습니다.`);
+        await refresh();
+      });
+    }
+
     function renderLagProfiles(profiles) {
       const list = Object.values(profiles || {});
       const body = document.getElementById("lagBody");
@@ -1412,6 +1628,7 @@
             externalBoostMin: Number(document.getElementById("extBoostMin").value),
             manualHeatMaxMin: Number(document.getElementById("manualHeatMax").value),
             floorMinC: Number(document.getElementById("floorMinC").value),
+            googleApiEnabled: document.getElementById("googleApiEnabled").checked,
             dailyReportEnabled: document.getElementById("dailyReportEnabled").value === "true",
             dailyReportHour: Math.max(0, Math.min(23, Number(document.getElementById("dailyReportHour").value))),
             gasKrwPerHour: Number(document.getElementById("gasRate").value),
@@ -1419,9 +1636,15 @@
             masterFloorEntity: document.getElementById("masterFloorSel").value,
             outdoorTempEntity: document.getElementById("outdoorTempSel").value,
             weatherLocation: document.getElementById("weatherLoc").value.trim() || "서울",
+            // 엔티티 목록을 못 불러온 경우(선택지 없음) 기존 가스 센서 유지
+            gasUsageEntity: document.getElementById("gasUsageSel").options.length > 1
+              ? document.getElementById("gasUsageSel").value : (currentSettings.gasUsageEntity || ""),
+            gasBillingDay: Math.max(1, Math.min(31, Number(document.getElementById("gasBillingDay").value) || 1)),
+            gasWeekStart: Number(document.getElementById("gasWeekStart").value),
           }),
         });
-        showMsg("보일러 스윙 온도, 1회 최대 가동 시간(5~15분), 바닥 상한, 센서, 이력 보존 기간이 저장되었습니다.");
+        delete document.getElementById("googleApiEnabled").dataset.dirty;
+        showMsg("보일러 스윙 온도, 1회 최대 가동 시간(5~15분), 바닥 상한, 센서(바닥·외기·도시가스), 가스 기준일, 이력 보존 기간, Google API 사용 여부가 저장되었습니다.");
         await refresh();
       });
     }

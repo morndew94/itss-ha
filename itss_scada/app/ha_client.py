@@ -6,6 +6,7 @@ import logging
 import os
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -154,6 +155,41 @@ class HomeAssistantClient:
         """Return (value_0p1, last_reported_kst_iso, age_sec) for a numeric sensor (호환용)."""
         val, ts_iso, age, _ = await self.get_numeric_reading(entity_id)
         return val, ts_iso, age
+
+    async def get_history(
+        self, entity_id: str, start: datetime, end: datetime | None = None
+    ) -> list[tuple[datetime, str]]:
+        """HA recorder 상태 이력 (GET /api/history/period/<start>) -> [(변경 시각 KST, state 문자열)].
+
+        minimal_response: 중간 항목은 state/last_changed 만 반환. 보존 기간(recorder purge_keep_days) 이후는 없음.
+        """
+        if not self.is_configured or not entity_id:
+            return []
+        params: dict[str, str] = {
+            "filter_entity_id": entity_id,
+            "minimal_response": "",
+            "no_attributes": "",
+            "significant_changes_only": "0",
+        }
+        if end is not None:
+            params["end_time"] = end.isoformat(timespec="seconds")
+        url = f"{self.base_url}/history/period/{quote(start.isoformat(timespec='seconds'), safe='')}"
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(url, headers=self._headers(), params=params)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GET /history/period HTTP {resp.status_code}: {resp.text[:200]}")
+        data = resp.json() or []
+        out: list[tuple[datetime, str]] = []
+        for st in (data[0] if data else []):
+            ts = st.get("last_changed") or st.get("last_updated")
+            if not ts:
+                continue
+            try:
+                at = datetime.fromisoformat(str(ts)).astimezone(KST)
+            except ValueError:
+                continue
+            out.append((at, str(st.get("state"))))
+        return out
 
     async def list_entities(self) -> dict[str, list[dict[str, Any]]]:
         """Return temperature sensors, all sensors, climate, window binary_sensors, and notify entities."""

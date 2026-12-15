@@ -1,4 +1,4 @@
-# I.T.S.S. 아키텍처 및 데이터 규격서 (v2.9.1)
+# I.T.S.S. 아키텍처 및 데이터 규격서 (v2.9.3)
 
 이 문서는 Home Assistant **Add-on(HA Ingress 전용)** 구조를 기준으로 작성되었습니다. 이전 버전(v1.0)의 `custom_components/itss` 통합구성요소 구조는 더 이상 존재하지 않습니다.
 
@@ -19,6 +19,7 @@
 | 저장 | `app/storage/db.py` | SQLite(WAL) |
 | 관측 | `app/debug_trace.py` | 회전 파일 로그, JSONL 트레이스 |
 | 쾌적 학습 | `app/comfort.py` | (v2.9.1) 추움 신호 기록/분석, 제안 전용 (3.0.4) |
+| 도시가스 | `app/gas.py` | (v2.9.2) 누적 계량값 판독 판정(`ingest`), 시계열 적분(`GasSeries`), 기간 경계/요약, 표시·리포트 전용 (3.0.6) |
 
 기동: `run.sh` -> `uvicorn --factory app.main:create_app --host 0.0.0.0 --port 8099`. 제어 루프는 FastAPI `lifespan` 안의 백그라운드 task 로 `update_interval_sec`(기본 60 s) 마다 `run_control_cycle()` 을 호출합니다.
 
@@ -141,6 +142,27 @@
 - 코드: `integrations/google_gemini_advisor.py` 에 `compute_room_daily_stats`, `format_daily_report_text`, `GeminiThermalAdvisor.generate_daily_report` 추가(기존 `generate_report` 유지). `stats_rows_since` 가 `floorTemp`/`floorSrc`/`outdoorTemp` 도 반환. 상수 `DAILY_REPORT_DEFAULT_HOUR`=8, `DAILY_REPORT_SEND_WINDOW_H`=4 h, `DAILY_REPORT_MAX_CHARS`=3500.
 - 제어 설정은 절대 변경하지 않습니다.
 
+### 3.0.6 (v2.9.2) 도시가스 사용량 (`gas.py`, 표시·리포트 전용)
+
+- 설정: `gasUsageEntity`(기본 `sensor.kocom_gas_usage`, 비우면 사용 안 함, 애드온 옵션 `gas_usage_entity`), `gasBillingDay`(1 ~ 31, 기본 1, 옵션 `gas_billing_day`, 그 달 말일보다 크면 말일), `gasWeekStart`(0 = 월 ... 6 = 일, UI 전용). sensor 변경 시 `reset_gas_tracking()` 으로 추적 상태 초기화, 기준일/주 시작 변경 시 시계열 cache 만 무효화합니다.
+- 판독: 제어 루프(`_loop`)가 `run_control_cycle()` 직후 `sample_gas_meter()` 를 별도 try 로 호출합니다(제어 회차와 독립, 실패해도 제어에 영향 없음). `gas.parse_meter_state` 로 HA state 를 해석하고(`OK`/`UNAVAILABLE`/`NOT_NUMERIC`, `state_class=measurement` 는 경고), `gas.ingest` 순수 함수가 판정합니다.
+
+| action | 조건 | 처리 |
+| :--- | :--- | :--- |
+| `STORE` | 값 증가, 또는 변화 없음 + 마지막 저장 후 30 min(`GAS_HEARTBEAT_MIN`) 경과 | `gas_readings` 저장 |
+| `SKIP` | 값 변화 없음, 하트비트 전 | 저장 안 함 |
+| `PENDING` | 감소, 또는 증가폭 > `max(GAS_SPIKE_MIN_M3 = 2.0 m³, GAS_MAX_RATE_M3_PER_H = 10 m³/h x 경과 h)` | 보류(저장 안 함), 방향/횟수를 `gas_state` 에 기록 |
+| `RESET` | 같은 방향 PENDING 이 연속 3회(`GAS_ANOMALY_CONFIRM`) | 새 기준점으로 저장(`reset=1`), 증가분 0 처리 |
+
+- 적분(`GasSeries`): 판독 i-1 -> i 증가분(reset/감소 시 0)을 두 시각 사이에 균등 분포로 보고 임의 시각 누적 U(t)를 선형 보간합니다. 기간 사용량 = U(끝) - U(시작)이므로 자정/주 시작/월 기준일 경계는 시간 비율로 배분됩니다. 판독 공백 >= 3 h(`GAS_GAP_ESTIMATE_H`)와 겹치거나 coverage < 0.98 이면 `estimated`, 첫 판독이 기간 시작보다 60 s 넘게 늦으면 `partial`.
+- 기간(`summarize`/`history`): 일(자정), 주(`gasWeekStart` 요일 시작, 7 일), 월(`gasBillingDay` 00:00 ~ 다음 기준일 전날, 기준일이 말일보다 크면 말일). 일 외 기간은 경과 0.25 일 이상이면 `dailyAvg`, 진행 중이면 단순 선형 `projected`(참고용).
+- HA 이력 가져오기(`backfill_gas_history`): 첫 연결(판독 0건, backfill 기록 없음) 시 자동, 또는 `POST /api/v1/gas/backfill`. `ha_client.get_history()` 가 `GET /api/history/period/<start>?filter_entity_id=...&end_time=...&minimal_response&no_attributes&significant_changes_only=0` 를 호출하며, 현재 첫 판독 이전 구간을 최대 `GAS_BACKFILL_DAYS`=35 일 전까지 채웁니다(`source=BACKFILL`, 하트비트 없이 `ingest`). HA recorder 는 `purge_keep_days`(기본 10 일)만 보존하므로 실제로는 보통 약 10 일치입니다. 결과(status `OK`/`EMPTY`/`NOTHING_BEFORE`/`UNSUPPORTED`/`ERROR`, rows, 기간)는 KV `gas_backfill[entity]` 에 기록합니다.
+- 보존(`prune_gas_readings`, 60 회 판독마다): `GAS_THIN_AFTER_DAYS`=35 일 이전은 entity/시간당 마지막 1건만 유지(reset 행 유지), `GAS_KEEP_DAYS`=800 일 이전 삭제. 시계열 로드 범위 `GAS_SERIES_LOAD_DAYS`=400 일.
+- API: `GET /api/v1/gas/usage?days=14&weeks=8&months=12`(`summary` + `daily`/`weekly`/`monthly`), `POST /api/v1/gas/sample`(`{live, summary}`), `POST /api/v1/gas/backfill`(`{result, summary}`, sensor 미설정 시 409). `/api/v1/status` 에 `gas` 요약(`live`, `lastValue`, `pending`, `lastReset`, `backfill`, `readings`, 기간별 사용량).
+- 오류 격리: gas sensor 오류는 HA entity 오류 배너를 덮어쓰지 않고 가스 패널(`gas.live`)에만 표시합니다.
+- 일일 리포트: `gas_report_context()` 가 `last24hM3`/`last24hEstimated`/`yesterdayM3`/`thisMonthLabel`/`thisMonthM3`/`lastMonthM3`/`billingDay`/`m3PerHeatingHour`(보일러 가동 0.5 h 이상일 때)를 만들어 리포트 context `gas` 에 넣고, 본문에 "⛽ 도시가스 24시간 ... · 어제 ... · 이번 달(...) ... · 보일러 1시간당 ...(온수·조리 포함)" 줄을 추가합니다.
+- 제어에는 반영하지 않습니다. 사용량에는 온수·조리가 포함됩니다.
+
 ### 3.1 P000 SENTINEL 내부 우선순위
 
 | 순서 | 검사 | 코드 |
@@ -215,6 +237,7 @@
 | `rooms` | **(v2.9.1)** `room_temp_offset_c`(기본 0, 자동 마이그레이션), `room_name`(PK), `room_temp_entity`, `climate_entity`, `window_sensor_entity`, `has_floor_sensor`, `floor_estimate_enabled`(v2.8.0, 기본 1), `floor_offset_c`, `target_temp`, `control_mode`, `manual_action`, `weight`, `updated_at` |
 | `schedules` | `slot_id`(PK), `label`, `start_hour`, `end_hour`, `offset_c`, `enabled` (기본 4개 슬롯) |
 | `kv_store` | `key`(PK), `value_json` |
+| `gas_readings` | **(v2.9.2)** `id`(PK, AUTOINCREMENT), `entity`, `ts`(ISO KST), `value`(누적 계량값), `reset`(새 기준점 여부, 기본 0), `source`(`POLL`/`BACKFILL`, 기본 `POLL`). 인덱스 `idx_gas_entity_ts(entity, ts)` |
 | `cycles` | `cycle_id`(PK), `room_name`, 시각 컬럼(`scheduled_at`, `execution_started_at`, `control_issued_at`, `control_confirmed_at`, `observed_at`, `saved_at`), `execution_status`, `command_action`, `safety_reason`, `room_temp`, `floor_temp`, `target_temp`, `payload_json`, v2.7.0 추가: `combustion_confirmed`, `dry_run`, `effective_target`, `outdoor_temp`, `floor_sensor_source` |
 
 - 인덱스: `idx_cycles_room_time(room_name, execution_started_at DESC)`, `idx_cycles_time(execution_started_at)`. 통계/차트 쿼리는 `payload_json` 파싱 없이 컬럼만 사용합니다.
@@ -234,6 +257,8 @@
 | `fitted_rc_params` | RC 피팅 결과(`status=READY` 일 때만 저장) |
 | `comfort_events` | **(v2.9.1)** 쾌적 학습 신호(60 일, 최대 500 개) |
 | `daily_report_last` | **(v2.9.1)** 일일 리포트 마지막 발송 일자(발송 전 기록) |
+| `gas_state` | **(v2.9.2)** 도시가스 판독 상태: `entity`, `lastValue`, `lastAt`, `lastStoredAt`, `pendingDir`/`pendingCount`/`pendingSince`, `lastResetAt`/`lastResetFrom`/`lastResetTo`, `unit` |
+| `gas_backfill` | **(v2.9.2)** entity별 HA 이력 가져오기 결과(`status`, `rows`, `fromAt`, `toAt`, `at`, `error`) |
 
 **옵션 우선순위** (`resolve_settings`): 기본값 <- 애드온 옵션 <- UI 저장값. 단 `options_snapshot` 과 비교하여 지난 부팅 이후 옵션이 바뀐 항목은 옵션 값이 우선합니다(snapshot 이 없는 업그레이드 첫 부팅은 UI 저장값 유지). `update_interval_sec` 는 옵션 전용입니다.
 
@@ -262,6 +287,15 @@
 | `dryRun` | **(v2.7.0)** 시험 운전 회차 여부 (통계/학습에서 제외 판단에 사용) |
 | `dispatchResult` | **(v2.7.0)** `SENT`, `NO_CHANGE`, `DRY_RUN`, `FAILED`, `NONE` |
 | `diagnostics` | **(v2.7.0)** `floorReportIntervalSec`, `floorStaleThresholdSec`, `floorLatencyC`, `roomReportIntervalSec`, `roomStaleThresholdSec`, `vRoomRate`, `vRoomSmooth`, `vFloor`, `drop5mRoom`, `trend10mRoom`, `trend10mFloor`, `dispatchCalls`, `antiChatterBlocked`, **(v2.9.0)** `groupRole`, `groupLeader`, 실패 시 `error` |
+
+### API/알림 추가 사항 (v2.9.3)
+
+- 설정 `googleApiEnabled`(기본 true, `PATCH /api/v1/settings`, UI 체크박스). false 면 외기 Gemini 폴백과 일일 리포트 Gemini 분석을 호출하지 않음(리포트 status `DISABLED`). `/api/v1/status` 에 `googleApiKeyConfigured`.
+
+### API/알림 추가 사항 (v2.9.2)
+
+- 설정 `gasUsageEntity`(기본 `sensor.kocom_gas_usage`, 빈 값 = 사용 안 함), `gasBillingDay`(기본 1, 1 ~ 31), `gasWeekStart`(기본 0, 0 ~ 6) (`PATCH /api/v1/settings`).
+- `GET /api/v1/gas/usage?days=14&weeks=8&months=12`, `POST /api/v1/gas/sample`, `POST /api/v1/gas/backfill`(sensor 미설정 시 409) (3.0.6). `/api/v1/status` 에 `gas` 요약. 일일 리포트 context 에 `gas`.
 
 ### API/알림 추가 사항 (v2.9.1)
 

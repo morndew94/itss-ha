@@ -1,6 +1,6 @@
 # I.T.S.S. Thermal SCADA (Home Assistant Add-on)
 
-Home Assistant **전용 애드온(Add-on + Ingress 웹 UI)** 입니다. 온돌(바닥 난방) 방별 제어, 단일 마스터 바닥 sensor 기반 하이브리드 다중 방 제어, 센서 보고 주기 학습, KST 회차 이력 DB, 실운전 분석용 로그/트레이스를 제공합니다. 버전은 **2.9.1** 입니다.
+Home Assistant **전용 애드온(Add-on + Ingress 웹 UI)** 입니다. 온돌(바닥 난방) 방별 제어, 단일 마스터 바닥 sensor 기반 하이브리드 다중 방 제어, 센서 보고 주기 학습, KST 회차 이력 DB, 실운전 분석용 로그/트레이스를 제공합니다. 버전은 **2.9.3** 입니다.
 
 핵심 요약
 
@@ -34,10 +34,12 @@ Home Assistant **전용 애드온(Add-on + Ingress 웹 UI)** 입니다. 온돌(�
 - **보일러 통계/차트**: 최근 24 h(시간 기준) KPI, 보일러 가동 시간·duty·단펄스 횟수·추정 가스비, `GET /api/v1/chart` 기반 24 h 차트. 시험 운전의 가상 HEAT 는 가동 시간에서 제외합니다.
 - **P400 스케줄**: DB 에 저장된 시간대별 목표 offset 슬롯(기본 4개)을 UI 에서 편집합니다.
 - **프리셋**: `AUTO_ALL`, `AWAY`(-2.0 °C), `SLEEP`(-0.3 °C), `PREHEAT`(+0.2 °C), `VENTILATION`, `ALL_OFF`.
-- **외기 입력**: HA 센서(`outdoor_temp_entity`) 우선 -> 없으면 Open-Meteo API -> 실패 시 Gemini Search Grounding(API key 설정 시) -> 모두 실패하면 시간대 폴백.
+- **외기 입력**: HA 센서(`outdoor_temp_entity`) 우선 -> 없으면 Open-Meteo API -> 실패 시 Gemini Search Grounding(API key 설정 + UI "Google API 사용" 체크 시) -> 모두 실패하면 시간대 폴백.
+- **Google API 사용 체크박스 (v2.9.3)**: UI 설정의 `googleApiEnabled`(기본 ON). 끄면 Gemini 호출(외기 폴백, 일일 리포트 분석)을 하지 않아 과금이 발생하지 않습니다. Open-Meteo 외기와 리포트 요약은 유지됩니다.
 - **알림**: HA `notify` 서비스 및 HA `telegram_bot`(`chat_id`, 구형 HA 는 `target` 으로 재시도). 보일러 ON/OFF 변화, 치명 안전 사유, 조절기 명령 실패, 난방 부족, 제어 루프 연속 실패를 알립니다.
 - **Gemini 일일 리포트 (v2.9.1, 자동 발송, 참고용)**: 매일 `dailyReportHour`(기본 08시 KST)에 설정된 알림(HA notify / Telegram)으로 24 h 요약 + Gemini 분석을 발송합니다. UI 버튼(`POST /api/v1/report/daily`)으로 미리보기/즉시 발송도 가능합니다. API key 가 없으면 요약만 발송합니다. 제어 설정은 절대 변경하지 않습니다(8장 참조).
 - **실내 센서 보정값 (v2.9.1)**: 방별 `roomTempOffsetC`(-3.0 ~ +3.0 °C)로 실내 온도 센서 편차를 보정하고, 동시 비교 측정으로 보정값을 제안합니다(8장 참조).
+- **도시가스 사용량 (v2.9.2, 표시·리포트 전용)**: 누적 계량값 sensor 로 일간/주간/월간(기준일) 사용량을 계산해 UI 패널과 일일 리포트에 표시합니다. 제어에는 쓰이지 않습니다(8-D 참조).
 - **쾌적 학습 (v2.9.1, 제안 전용)**: 월패드 조작/ITSS 수동 ON 을 "추움" 신호로 기록하여 목표 온도/바닥 최저 온도 상향을 **제안**만 합니다(자동 적용 없음, 8장 참조).
 - **RC 피팅/offset 제안**: `POST /api/v1/calibrate/auto`. 마스터 방의 실측 바닥만 사용하고, 슬레이브 방 floor offset 은 **제안값만** 반환·저장(`suggested_floor_offsets`)하며 자동 적용하지 않습니다. UI 에서 방별 버튼으로 적용합니다.
 
@@ -95,10 +97,11 @@ itss-ha/
 │       ├── main.py                    # FastAPI 서버, ItssEngine(제어 루프), REST API, IP guard
 │       ├── const.py                   # 안전 한계/타이머 상수 (과열 기준 단일 출처)
 │       ├── comfort.py                 # 쾌적 학습(v2.9.1): 추움 신호 기록/분석, 제안 전용
+│       ├── gas.py                     # 도시가스 사용량(v2.9.2): 누적 계량값 판독 판정/기간별 적분
 │       ├── debug_trace.py             # 텍스트 로그 회전 파일 + JSONL 판단 트레이스
 │       ├── ha_client.py               # HA Supervisor API 클라이언트 (last_reported 우선)
 │       ├── static/index.html          # SCADA 대시보드 웹 UI
-│       ├── storage/db.py              # SQLite (rooms, schedules, kv_store, cycles) / WAL
+│       ├── storage/db.py              # SQLite (rooms, schedules, kv_store, cycles, gas_readings) / WAL
 │       ├── models/schema.py           # CycleRecord 등 KST 스키마
 │       ├── protocols/
 │       │   ├── p000_sentinel.py       # 안전 인터락
@@ -117,6 +120,8 @@ itss-ha/
 │   ├── test_v27_hardening.py          # v2.7.0 안전/센서/통계/디버그 회귀 테스트
 │   ├── test_v28_floor_estimate.py     # v2.8.0 바닥 추정 ON/OFF·offset 테스트
 │   ├── test_v291_comfort_report.py    # v2.9.1 쾌적 학습/일일 리포트/센서 보정 테스트 (11개)
+│   ├── test_v292_gas_usage.py         # v2.9.2 도시가스 사용량 테스트
+│   ├── test_v293_google_api_toggle.py # v2.9.3 Google API 사용 체크박스 테스트
 │   ├── test_addon_api.py, test_protocols.py, test_lag_and_restart.py, test_google_and_multizone.py
 └── .github/workflows/validate.yml     # ruff + pytest (Python 3.12)
 ```
@@ -159,6 +164,8 @@ HA **애드온 구성** 화면의 옵션입니다.
 | `master_floor_entity` | `""` | entity ID | 마스터 바닥 온도 sensor. 비어 있으면 AUTO 차단, LIVE 전환 불가 |
 | `outdoor_temp_entity` | `""` | entity ID | 외기 sensor 또는 `weather.*` entity (선택) |
 | `gas_krw_per_hour` | 1200 | 100 ~ 10000 KRW/h | 추정 가스비 계산 단가 |
+| `gas_usage_entity` | `sensor.kocom_gas_usage` | entity ID | (v2.9.2) 도시가스 누적 계량값 sensor. 비우면 사용 안 함 |
+| `gas_billing_day` | 1 | 1 ~ 31 | (v2.9.2) 월 기준일(검침일). 그 달 말일보다 크면 말일로 처리 |
 | `ha_token` | `""` | password | 비워두면 Supervisor token 사용 |
 | `notify_service` | `""` | 문자열 | HA `notify` 서비스/entity 이름 |
 | `telegram_chat_id` | `""` | 문자열 | HA `telegram_bot` 대상 chat_id |
@@ -224,7 +231,7 @@ print(flat[["ts", "room", "inputs.roomTemp", "inputs.floorTemp", "decision.actio
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -v          # 전체 84개 테스트. tests/conftest.py 가 외부 네트워크를 차단합니다
+pytest -v          # 전체 92개 테스트. tests/conftest.py 가 외부 네트워크를 차단합니다
 
 # 로컬에서 웹 UI 실행 (http://127.0.0.1:8099)
 ITSS_ALLOWED_IPS="*" uvicorn --factory itss_scada.app.main:create_app --port 8099
@@ -236,7 +243,7 @@ ITSS_ALLOWED_IPS="*" uvicorn --factory itss_scada.app.main:create_app --port 809
 
 ---
 
-## 8. v2.9.1 변경 사항
+## 8. v2.9.1 / v2.9.2 / v2.9.3 변경 사항 (v2.9.2 는 8-D, v2.9.3 은 8-E)
 
 2026-11-25 field trace: 월패드(또는 다른 HA 자동화)에서 설정온도를 24 °C 로 올려도 ITSS 가 약 1 분 안에 15 °C 로 되돌렸고, 0 min 가동 후에도 30 min 잔열 휴지를 시작했습니다. 사용자가 수동으로 난방을 켤 수 없는 문제였습니다.
 
@@ -296,11 +303,34 @@ ITSS_ALLOWED_IPS="*" uvicorn --factory itss_scada.app.main:create_app --port 809
 
 - 설정(UI, `PATCH /api/v1/settings`): `dailyReportEnabled`(bool, 기본 true), `dailyReportHour`(KST 0 ~ 23 시, 기본 8, 범위 밖 422). UI "자동 발송", "발송 시각".
 - 하루 1회, 현재 KST 시각이 `dailyReportHour` 이후 4 h 이내일 때 설정된 알림(HA notify / Telegram)으로 발송합니다(`DAILY_REPORT_SEND_WINDOW_H`=4 h, 재시작 후 늦은 발송 방지). 발송 전에 KV `daily_report_last` 에 날짜를 기록하므로 실패해도 반복 발송하지 않습니다. 백그라운드 task 로 실행되어 1 min 제어 루프를 막지 않습니다.
-- 내용(결정적, 항상 발송): 기간/커버 시간, 보일러 가동/duty/단펄스/가스비, KPI(목표 ±0.15 °C 대역 비율, 최대 overshoot, 안전 개입 횟수), 방별 평균 실내/실효 목표/목표 - 0.3 °C 미만 시간 비율/난방 시간(min), 바닥/외기 범위, 사용자 난방 요청(최근 24 h 쾌적 신호), 쾌적 제안. 이어서 "Gemini 분석": 모델 `gemini-3.8-flash`(`generateContent` v1beta, `x-goog-api-key` 헤더), 한국어 plain text 8줄 이하(한 줄 요약, 숫자 포함 이상 징후 1~3개, 설정 제안 1~2개 — 로컬 쾌적 제안 평가). thought 파트는 제외. API key 없음/실패 시 요약만 발송(status `NO_API_KEY`/`ERROR`). 본문은 3500 자로 자릅니다(Telegram 4096 자 한도, `DAILY_REPORT_MAX_CHARS`=3500).
+- 내용(결정적, 항상 발송): 기간/커버 시간, 보일러 가동/duty/단펄스/가스비, KPI(목표 ±0.15 °C 대역 비율, 최대 overshoot, 안전 개입 횟수), 방별 평균 실내/실효 목표/목표 - 0.3 °C 미만 시간 비율/난방 시간(min), 바닥/외기 범위, 사용자 난방 요청(최근 24 h 쾌적 신호), 쾌적 제안. 이어서 "Gemini 분석": 모델 `gemini-3.8-flash`(`generateContent` v1beta, `x-goog-api-key` 헤더), 한국어 plain text 8줄 이하(한 줄 요약, 숫자 포함 이상 징후 1~3개, 설정 제안 1~2개 — 로컬 쾌적 제안 평가). thought 파트는 제외. API key 없음/실패/UI 에서 Google API 사용 꺼짐 시 요약만 발송(status `NO_API_KEY`/`ERROR`/`DISABLED`). 본문은 3500 자로 자릅니다(Telegram 4096 자 한도, `DAILY_REPORT_MAX_CHARS`=3500).
 - 개인정보: Gemini 전송 전 방 이름을 `ROOM_A`, `ROOM_B`... 로 익명화하고 응답에서 원래 이름으로 되돌립니다.
 - API: `POST /api/v1/report/daily?send=false|true` → `{kpis, report(Gemini 텍스트), status, text(전체 조합), context, sent?}`. UI 버튼 "일일 리포트 미리보기 (Gemini)", "리포트 알림 발송".
 - 코드: `integrations/google_gemini_advisor.py` 에 `compute_room_daily_stats`, `format_daily_report_text`, `GeminiThermalAdvisor.generate_daily_report` 추가(기존 `generate_report` 유지). `stats_rows_since` 가 `floorTemp`/`floorSrc`/`outdoorTemp` 도 반환. 상수 `DAILY_REPORT_DEFAULT_HOUR`=8, `DAILY_REPORT_SEND_WINDOW_H`=4 h, `DAILY_REPORT_MAX_CHARS`=3500.
 - 제어 설정은 절대 변경하지 않습니다.
+
+### 8-D. 도시가스 사용량 (v2.9.2, `gas.py`, 표시·리포트 전용)
+
+- 설정: `gasUsageEntity`(기본 `sensor.kocom_gas_usage`, 비우면 사용 안 함, 애드온 옵션 `gas_usage_entity`), `gasBillingDay`(월 기준일/검침일 1 ~ 31, 기본 1, 옵션 `gas_billing_day`. 그 달 말일보다 크면 말일로 처리), `gasWeekStart`(0 = 월 ... 6 = 일, UI 전용). `PATCH /api/v1/settings` 로 변경하며, sensor 를 바꾸면 추적 상태를 초기화합니다.
+- 해석: sensor 값을 **누적 계량값**으로 보고 증가분만 사용량으로 셉니다. 제어 회차와 별도로 제어 루프 tick(60 s)마다 판독하며, 값이 증가했거나 30 min 하트비트(`GAS_HEARTBEAT_MIN`)마다 1건 저장합니다(SQLite `gas_readings`).
+- 이상값 처리: 값 감소 또는 `max(2.0 m³, 10 m³/h x 경과 시간)` 초과 급증은 **보류(PENDING)** 하고, 같은 방향 이상이 연속 3회(`GAS_ANOMALY_CONFIRM`) 확인되면 **새 기준점(RESET)** 으로 인정합니다(그 점프는 사용량에 더하지 않음). 한 번 튀었다 돌아온 값(통신 오류)은 무시합니다. 계량기 교체나 월 단위로 0 으로 돌아가는 counter 도 그대로 동작합니다.
+- 사용량 계산: 두 판독 사이 증가분을 그 시간 동안 고르게 쓴 것으로 보고, 기간 경계(자정, 주 시작, 월 기준일)에 시간 비율로 나눕니다. 판독 공백이 3 h(`GAS_GAP_ESTIMATE_H`) 이상인 기간은 "추정", 기간 중간에 기록이 시작되면 "기록 중간 시작" 으로 표시합니다. 진행 중인 주/월은 일평균을, 월은 단순 선형 예상(참고용)도 함께 보여줍니다.
+- 기간: 오늘/어제, 이번 주/지난 주(주 시작 요일 기준), 이번 달/지난 달(기준일부터 다음 기준일 전날까지).
+- 처음 연결 시 HA recorder 이력(`GET /api/history/period/<start>?filter_entity_id=...&end_time=...&minimal_response&no_attributes&significant_changes_only=0`)에서 최대 35 일(`GAS_BACKFILL_DAYS`) 전까지 가져옵니다. 단 HA recorder 는 `purge_keep_days`(기본 10 일)만 보존하므로 보통 약 10 일치입니다.
+- 보존: 35 일(`GAS_THIN_AFTER_DAYS`)까지 전 해상도, 이후는 시간당 마지막 1건(reset 행은 유지)으로 줄이고 800 일(`GAS_KEEP_DAYS`) 후 삭제합니다.
+- API: `GET /api/v1/gas/usage?days=14&weeks=8&months=12`, `POST /api/v1/gas/sample`(지금 판독), `POST /api/v1/gas/backfill`(HA 이력 가져오기, sensor 미설정 시 409). `/api/v1/status` 에 `gas` 요약이 포함됩니다.
+- UI: 패널 "도시가스 사용량 · 일간 / 주간 / 월간(기준일)" — metric 카드와 일/주/월 표(막대, 빗금 막대 = 추정), 버튼 [지금 판독] [HA 이력 가져오기]. 설정 폼에 sensor 선택, 월 기준일, 주 시작 요일이 추가됩니다. sensor 오류(entity 없음 등)는 HA entity 오류 배너를 덮어쓰지 않고 가스 패널 안에만 표시되며, `state_class=measurement` 이면 순간값(유량) sensor 일 수 있다는 경고를 표시합니다.
+- 일일 리포트(Gemini/Telegram): "⛽ 도시가스 24시간 ... · 어제 ... · 이번 달(...) ... · 보일러 1시간당 ...(온수·조리 포함)" 줄이 추가되고 Gemini prompt context 에 `gas` 가 포함됩니다.
+- 한계: 제어에 반영하지 않습니다. 도시가스 사용량에는 난방뿐 아니라 온수·조리가 포함됩니다.
+- 상수(`const.py`): `GAS_HEARTBEAT_MIN`=30 min, `GAS_ANOMALY_CONFIRM`=3, `GAS_MAX_RATE_M3_PER_H`=10 m³/h, `GAS_SPIKE_MIN_M3`=2.0 m³, `GAS_GAP_ESTIMATE_H`=3 h, `GAS_THIN_AFTER_DAYS`=35 일, `GAS_KEEP_DAYS`=800 일, `GAS_BACKFILL_DAYS`=35 일.
+
+### 8-E. Google API 사용 체크박스 (v2.9.3, `googleApiEnabled`)
+
+- v2.9.2(도시가스 사용량)는 별도 배포 없이 v2.9.3 에 함께 포함되었습니다.
+- 설정: `googleApiEnabled`(기본 true, UI 전용, 애드온 옵션 없음). UI 패널 "보일러 ON/OFF ..." 의 체크박스 + 저장 버튼, 또는 `PATCH /api/v1/settings`.
+- false 이면 Gemini API 를 호출하지 않습니다: 외기 폴백 체인에서 Gemini Search Grounding 단계를 건너뛰고(`FallbackWeatherProvider.set_gemini_enabled`), 일일 리포트는 결정론적 요약만 발송합니다(status `DISABLED`). Open-Meteo 외기와 제어 루프는 영향 없습니다.
+- `/api/v1/status` 에 `googleApiKeyConfigured`(gemini_api_key 설정 여부) 추가. UI 는 키가 없으면 "· API 키 미설정" 표시.
+- 테스트: `tests/test_v293_google_api_toggle.py` (4개).
 
 ## 8.1 v2.9.0 변경 사항 (이력)
 

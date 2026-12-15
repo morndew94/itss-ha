@@ -3,7 +3,7 @@
 from datetime import timedelta, timezone
 
 DOMAIN = "itss"
-VERSION = "2.9.1"
+VERSION = "2.9.3"
 
 # Korea Standard Time (UTC+9)
 KST = timezone(timedelta(hours=9))
@@ -124,3 +124,15 @@ THERMOSTAT_SETPOINT_STEP = 0.5
 SENSOR_RESOLUTION = 0.1
 HEAT_SETPOINT_MAX_BOOST_C = 3.0  # 조절기 현재온도 기준 동적 ON 설정온도 최대 상향폭
 
+
+# v2.9.2 도시가스 사용량 (누적 계량값 센서 -> 일간/주간/월간 사용량, 제어 미반영)
+GAS_DEFAULT_ENTITY = "sensor.kocom_gas_usage"
+GAS_HEARTBEAT_MIN = 30.0          # 값이 그대로여도 이 주기마다 1건 저장 (기간 경계 배분 정확도)
+GAS_ANOMALY_CONFIRM = 3           # 감소/급증 값은 연속 이 횟수 확인 후 새 기준점(reset)으로 인정
+GAS_MAX_RATE_M3_PER_H = 10.0      # 정상으로 볼 최대 사용 속도 (가정용 보일러+레인지 여유 포함 상한)
+GAS_SPIKE_MIN_M3 = 2.0            # 짧은 간격에서도 허용하는 최소 증가폭 (정수 단위 계량값 대비)
+GAS_GAP_ESTIMATE_H = 3.0          # 판독 공백이 이 시간 이상인 기간은 '추정' 표시
+GAS_THIN_AFTER_DAYS = 35          # 이보다 오래된 판독은 시간당 1건만 남김
+GAS_KEEP_DAYS = 800               # 판독 보존 기간 (전년 동월 비교용)
+GAS_BACKFILL_DAYS = 35            # 처음 연결 시 HA 이력에서 가져올 기간 (HA recorder 보존 기간까지만 존재)
+GAS_SERIES_LOAD_DAYS = 400        # 월별 12개 기간 계산용 판독 로드 범위

@@ -1,5 +1,5 @@
 name: "I.T.S.S. Thermal SCADA"
-version: "2.9.1"
+version: "2.9.3"
 slug: "itss_scada"
 description: "0.3C Ondol precision heating SCADA add-on (Ingress-only Web UI) with sensor report-interval tracking, 24h chart, presets, P400 scheduler, RC fitting, boiler cost stats, and HA/Telegram alerts."
 url: "https://github.com/morndew94/itss-ha"
@@ -31,6 +31,8 @@ options:
   master_floor_entity: ""
   outdoor_temp_entity: ""
   gas_krw_per_hour: 1200
+  gas_usage_entity: "sensor.kocom_gas_usage"
+  gas_billing_day: 1
   ha_token: ""
   notify_service: ""
   telegram_chat_id: ""
@@ -55,6 +57,8 @@ schema:
   master_floor_entity: str?
   outdoor_temp_entity: str?
   gas_krw_per_hour: int(100,10000)
+  gas_usage_entity: str?
+  gas_billing_day: int(1,31)
   ha_token: password?
   notify_service: str?
   telegram_chat_id: str?

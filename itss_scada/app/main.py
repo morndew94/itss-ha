@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from . import comfort
+from . import comfort, gas
 from .const import (
     CALIBRATION_MIN_REPORTS,
     CALIBRATION_MIN_SPAN_H,
@@ -41,6 +41,12 @@ from .const import (
     FLOOR_MIN_HYST_C,
     FLOOR_MIN_MAX_C,
     FLOOR_PEAK_MARGIN_C,
+    GAS_ANOMALY_CONFIRM,
+    GAS_BACKFILL_DAYS,
+    GAS_DEFAULT_ENTITY,
+    GAS_KEEP_DAYS,
+    GAS_SERIES_LOAD_DAYS,
+    GAS_THIN_AFTER_DAYS,
     HEAT_SETPOINT_MAX_BOOST_C,
     KST,
     LOOP_FAILURE_ALERT_COUNT,
@@ -195,6 +201,8 @@ _OPTION_SETTING_MAP: dict[str, tuple[str, Any]] = {
     "ventilation_hold_min": ("ventilationHoldMin", int),
     "history_retention_days": ("historyRetentionDays", int),
     "gas_krw_per_hour": ("gasKrwPerHour", int),
+    "gas_usage_entity": ("gasUsageEntity", str),
+    "gas_billing_day": ("gasBillingDay", int),
 }
 _OPTION_ONLY_SETTINGS = {"updateIntervalSec"}
 
@@ -217,8 +225,14 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "floorMinC": 0.0,
     "dailyReportEnabled": True,
     "dailyReportHour": DAILY_REPORT_DEFAULT_HOUR,
+    # v2.9.3 Google API(Gemini) 사용 여부: 끄면 외기 Gemini 폴백·일일 리포트 Gemini 분석 호출 안 함 (과금 차단)
+    "googleApiEnabled": True,
     "historyRetentionDays": 30,
     "gasKrwPerHour": 1200,
+    # v2.9.2 도시가스 사용량: 누적 계량값 센서, 월 기준일(검침일 1~31, 말일 초과 시 말일), 주 시작 요일(0=월~6=일)
+    "gasUsageEntity": GAS_DEFAULT_ENTITY,
+    "gasBillingDay": 1,
+    "gasWeekStart": 0,
     "notifyEvents": True,
 }
 
@@ -359,8 +373,14 @@ class SettingsPatchRequest(BaseModel):
     # Gemini 일일 리포트 자동 발송 (KST 시각)
     dailyReportEnabled: bool | None = None
     dailyReportHour: int | None = Field(default=None, ge=0, le=23)
+    # v2.9.3 Google API(Gemini) 사용 체크박스
+    googleApiEnabled: bool | None = None
     historyRetentionDays: int | None = Field(default=None, ge=1, le=365)
     gasKrwPerHour: int | None = Field(default=None, ge=100, le=10000)
+    # v2.9.2 도시가스 사용량 (빈 값 = 사용 안 함)
+    gasUsageEntity: str | None = Field(default=None, pattern=OPTIONAL_ENTITY_ID_PATTERN)
+    gasBillingDay: int | None = Field(default=None, ge=1, le=31)
+    gasWeekStart: int | None = Field(default=None, ge=0, le=6)
     notifyEvents: bool | None = None
 
 
@@ -571,6 +591,13 @@ class ItssEngine:
         self.lag_profiles: dict[str, dict[str, Any]] = {}
         # v2.9.1 쾌적 학습 이벤트 (월패드/ITSS 수동 ON = '추웠다' 신호)
         self.comfort_events: list[dict[str, Any]] = self.db.get_kv("comfort_events", []) or []
+        # v2.9.2 도시가스 판독 상태 (마지막 값/보류 중 이상값) + 화면용 최근 판독 + 계산 캐시
+        self.gas_state: dict[str, Any] = self.db.get_kv("gas_state", {}) or {}
+        self.gas_live: dict[str, Any] = {"status": "NOT_READ"}
+        self._gas_cache: tuple[tuple[Any, ...], gas.GasSeries] | None = None
+        self._gas_version = 0
+        self._gas_samples = 0
+        self._gas_lock = asyncio.Lock()
         self._report_task: asyncio.Task | None = None
         self._cycle_seq: int = 0
         self.cycle_lock = asyncio.Lock()
@@ -592,6 +619,8 @@ class ItssEngine:
             gemini_api_key=gemini_key,
         )
         self.advisor = GeminiThermalAdvisor(gemini_key)
+        self.gemini_key_configured = bool(gemini_key)
+        self.apply_google_api_enabled()
         self.notifier = notifier or PushNotifier(
             ha_client=self.ha,
             notify_service=str(opts.get("notify_service", "") or ""),
@@ -722,6 +751,16 @@ class ItssEngine:
             "warnings": warnings,
         }
 
+    # ------------------------------------------------------------------ Google API 사용 여부 (v2.9.3)
+    @property
+    def google_api_enabled(self) -> bool:
+        return bool(self.settings.get("googleApiEnabled", True))
+
+    def apply_google_api_enabled(self) -> None:
+        """설정값을 외기 클라이언트에 반영 (주입된 테스트용 클라이언트는 메서드가 없을 수 있음)."""
+        if hasattr(self.weather_client, "set_gemini_enabled"):
+            self.weather_client.set_gemini_enabled(self.google_api_enabled)
+
     # ------------------------------------------------------------------ Gemini 일일 리포트 (v2.9.1)
     def build_daily_report_context(self, now: datetime | None = None) -> dict[str, Any]:
         """지난 24시간 기록 요약 (결정론적 계산, Gemini 입력 겸 리포트 본문)."""
@@ -734,14 +773,21 @@ class ItssEngine:
         outs = [r["outdoorTemp"] for r in rows if r.get("outdoorTemp") is not None]
         recent = comfort.recent_events(self.comfort_events, since=since_dt)
         analysis = self.comfort_analysis(now)
+        boiler = compute_boiler_stats(
+            rows, interval_sec=self.settings["updateIntervalSec"], gas_krw_per_hour=self.settings["gasKrwPerHour"]
+        )
+        try:
+            gas_ctx = self.gas_report_context(now, boiler.get("heatingMinutes"))
+        except Exception:
+            _LOGGER.exception("일일 리포트 도시가스 집계 실패")
+            gas_ctx = None
         return {
             "periodStart": since_dt.isoformat(timespec="minutes"),
             "periodEnd": now.isoformat(timespec="minutes"),
             "coverageHours": round((now - first).total_seconds() / 3600.0, 1) if first else 0.0,
             "kpis": compute_daily_kpis(rows),
-            "boiler": compute_boiler_stats(
-                rows, interval_sec=self.settings["updateIntervalSec"], gas_krw_per_hour=self.settings["gasKrwPerHour"]
-            ),
+            "boiler": boiler,
+            "gas": gas_ctx,
             "rooms": compute_room_daily_stats(rows, interval_sec=self.settings["updateIntervalSec"]),
             "floorRangeC": [round(min(floors), 1), round(max(floors), 1)] if floors else None,
             "outdoorRangeC": [round(min(outs), 1), round(max(outs), 1)] if outs else None,
@@ -785,8 +831,11 @@ class ItssEngine:
         """24시간 요약 + Gemini 분석(키 있을 때) 생성, send=True 면 알림 발송."""
         now = now or datetime.now(tz=KST)
         ctx = self.build_daily_report_context(now)
-        ai = await asyncio.to_thread(self.advisor.generate_daily_report, ctx)
-        text = format_daily_report_text(ctx, ai.get("report"))[:DAILY_REPORT_MAX_CHARS]
+        if self.google_api_enabled:
+            ai = await asyncio.to_thread(self.advisor.generate_daily_report, ctx)
+        else:
+            ai = {"report": None, "status": "DISABLED"}  # UI 에서 Google API 사용 꺼짐: 호출 안 함
+        text = format_daily_report_text(ctx, ai.get("report"), ai.get("status"))[:DAILY_REPORT_MAX_CHARS]
         result = {"kpis": ctx["kpis"], "report": ai.get("report"), "status": ai.get("status"), "text": text,
                   "context": ctx}
         if send:
@@ -813,6 +862,228 @@ class ItssEngine:
 
         self._report_task = asyncio.create_task(_run())
         return True
+
+    # ------------------------------------------------------------------ 도시가스 사용량 (v2.9.2)
+    @property
+    def gas_entity(self) -> str:
+        return str(self.settings.get("gasUsageEntity") or "").strip()
+
+    def reset_gas_tracking(self) -> None:
+        """센서 변경 시 판독 상태 초기화 (기존 센서 판독 기록은 DB 에 그대로 둠)."""
+        self.gas_state = {"entity": self.gas_entity}
+        self.gas_live = {"status": "NOT_READ"}
+        self.db.set_kv("gas_state", self.gas_state)
+        self._gas_cache = None
+        self._gas_version += 1
+
+    async def sample_gas_meter(self, now: datetime | None = None) -> dict[str, Any]:
+        """가스 누적 계량값 1회 판독 (제어 루프와 별개). 값 변화/하트비트/확인된 reset 만 저장."""
+        async with self._gas_lock:  # 루프 판독과 [지금 판독]/이력 가져오기 동시 실행 방지
+            return await self._sample_gas_locked(now or datetime.now(tz=KST))
+
+    async def _sample_gas_locked(self, now: datetime) -> dict[str, Any]:
+        ent = self.gas_entity
+        if not ent:
+            self.gas_live = {"status": "NOT_SET"}
+            return self.gas_live
+        if self.gas_state.get("entity") != ent:
+            self.reset_gas_tracking()
+        if self.gas_state.get("lastValue") is None:
+            backfill = (self.db.get_kv("gas_backfill") or {}).get(ent)
+            if backfill is None and not self.db.gas_reading_bounds(ent)["count"]:
+                await self._backfill_gas_locked(now, GAS_BACKFILL_DAYS)
+
+        # 가스 센서 오류(미존재 등)가 화면 상단의 HA 엔티티 오류 표시를 덮지 않도록 보존
+        prev_err = getattr(self.ha, "last_state_error", None)
+        raw = await self.ha.get_state(ent)
+        if hasattr(self.ha, "last_state_error"):
+            self.ha.last_state_error = prev_err
+        m = gas.parse_meter_state(raw)
+        now_iso = now.isoformat(timespec="seconds")
+        if m["value"] is None:
+            if self.gas_live.get("status") != m["status"]:
+                _LOGGER.warning("도시가스 센서 판독 실패(%s): %s", m["status"], ent)
+            self.gas_live = {**m, "entity": ent, "at": now_iso}
+            return self.gas_live
+
+        action, new_state = gas.ingest(self.gas_state, float(m["value"]), now)
+        new_state["entity"] = ent
+        new_state["unit"] = m.get("unit")
+        if action in ("STORE", "RESET"):
+            self.db.add_gas_readings(ent, [(now_iso, float(m["value"]), action == "RESET", "POLL")])
+            self._gas_version += 1
+        if action == "RESET":
+            _LOGGER.warning(
+                "도시가스 계량값 기준점 재설정: %s -> %s %s (%d회 연속 확인, 이 점프는 사용량에서 제외)",
+                new_state.get("lastResetFrom"), new_state.get("lastResetTo"), m.get("unit"), GAS_ANOMALY_CONFIRM,
+            )
+        elif action == "PENDING" and int(new_state.get("pendingCount") or 0) == 1:
+            _LOGGER.info(
+                "도시가스 계량값 이상(%s): %s -> %s %s, 연속 확인 대기",
+                new_state.get("pendingDir"), self.gas_state.get("lastValue"), m["value"], m.get("unit"),
+            )
+        self.gas_state = new_state
+        self.db.set_kv("gas_state", self.gas_state)
+        self.gas_live = {**m, "entity": ent, "at": now_iso, "action": action}
+
+        self._gas_samples += 1
+        if self._gas_samples % 60 == 1:
+            self.prune_gas_readings(now)
+        return self.gas_live
+
+    async def backfill_gas_history(self, now: datetime | None = None, days: int = GAS_BACKFILL_DAYS) -> dict[str, Any]:
+        """HA recorder 이력에서 첫 판독 이전 구간을 채움 (보존 기간 밖은 없음). 결과는 kv gas_backfill 에 기록."""
+        async with self._gas_lock:
+            return await self._backfill_gas_locked(now or datetime.now(tz=KST), days)
+
+    async def _backfill_gas_locked(self, now: datetime, days: int) -> dict[str, Any]:
+        ent = self.gas_entity
+        if not ent:
+            return {"status": "NOT_SET"}
+        records = self.db.get_kv("gas_backfill") or {}
+        getter = getattr(self.ha, "get_history", None)
+        bounds = self.db.gas_reading_bounds(ent)
+        end = _parse_ts(bounds["firstAt"]) or now
+        start = now - timedelta(days=days)
+        result: dict[str, Any] = {"at": now.isoformat(timespec="seconds"), "rows": 0}
+        if getter is None:
+            result["status"] = "UNSUPPORTED"
+        elif end <= start:
+            result["status"] = "NOTHING_BEFORE"
+        else:
+            try:
+                hist = await getter(ent, start, end)
+                st_: dict[str, Any] = {}
+                rows: list[tuple[str, float, bool, str]] = []
+                for at, s in hist:
+                    v = gas.to_float(s)
+                    if v is None or at >= end:
+                        continue
+                    action, st_ = gas.ingest(st_, v, at, heartbeat_min=None)
+                    if action in ("STORE", "RESET"):
+                        rows.append((at.isoformat(timespec="seconds"), v, action == "RESET", "BACKFILL"))
+                self.db.add_gas_readings(ent, rows)
+                if rows and not bounds["count"]:
+                    # 실시간 판독이 이력의 마지막 값에서 이어지도록 상태 승계
+                    self.gas_state = {**st_, "entity": ent}
+                    self.db.set_kv("gas_state", self.gas_state)
+                result.update(status="OK" if rows else "EMPTY", rows=len(rows),
+                              fromAt=rows[0][0] if rows else None, toAt=rows[-1][0] if rows else None)
+                self._gas_version += 1
+            except Exception as err:  # noqa: BLE001
+                result.update(status="ERROR", error=str(err)[:200])
+                _LOGGER.warning("도시가스 HA 이력 가져오기 실패: %s", err)
+        records[ent] = result
+        self.db.set_kv("gas_backfill", records)
+        _LOGGER.info("도시가스 HA 이력 가져오기 (%s): %s, %d건", ent, result["status"], result["rows"])
+        return result
+
+    def prune_gas_readings(self, now: datetime | None = None) -> tuple[int, int]:
+        now = now or datetime.now(tz=KST)
+        deleted, thinned = self.db.prune_gas_readings(
+            (now - timedelta(days=GAS_THIN_AFTER_DAYS)).isoformat(timespec="seconds"),
+            (now - timedelta(days=GAS_KEEP_DAYS)).isoformat(timespec="seconds"),
+        )
+        if deleted or thinned:
+            _LOGGER.info("도시가스 판독 정리: 보존 기간 초과 %d건 삭제, 오래된 판독 %d건 시간당 1건으로 축약", deleted, thinned)
+            self._gas_version += 1
+        return deleted, thinned
+
+    def _gas_series(self, now: datetime) -> gas.GasSeries:
+        ent = self.gas_entity
+        key = (ent, self._gas_version, now.strftime("%Y-%m-%d"))
+        if self._gas_cache is not None and self._gas_cache[0] == key:
+            return self._gas_cache[1]
+        since = (now - timedelta(days=GAS_SERIES_LOAD_DAYS)).isoformat(timespec="seconds")
+        rows = []
+        for ts, v, reset in self.db.gas_readings_since(ent, since) if ent else []:
+            t = _parse_ts(ts)
+            if t is not None:
+                rows.append((t, v, reset))
+        series = gas.GasSeries.from_rows(rows)
+        self._gas_cache = (key, series)
+        return series
+
+    def _gas_known_until(self) -> datetime | None:
+        return _parse_ts(self.gas_state.get("lastAt")) if self.gas_state.get("entity") == self.gas_entity else None
+
+    def gas_summary(self, now: datetime | None = None) -> dict[str, Any]:
+        """화면/상태용 요약: 오늘·어제, 이번 주·지난 주, 이번 달·지난 달(기준일) + 센서 상태."""
+        now = now or datetime.now(tz=KST)
+        ent = self.gas_entity
+        billing_day = int(self.settings.get("gasBillingDay") or 1)
+        week_start = int(self.settings.get("gasWeekStart") or 0)
+        out: dict[str, Any] = {
+            "entity": ent or None,
+            "unit": self.gas_state.get("unit") or self.gas_live.get("unit") or "m³",
+            "billingDay": billing_day,
+            "weekStart": week_start,
+            "weekStartLabel": gas.WEEKDAY_KO[week_start],
+            "live": self.gas_live,
+            "lastValue": self.gas_state.get("lastValue"),
+            "lastValueAt": self.gas_state.get("lastAt"),
+            "pending": (
+                {"dir": self.gas_state.get("pendingDir"), "count": self.gas_state.get("pendingCount")}
+                if self.gas_state.get("pendingDir") else None
+            ),
+            "lastReset": (
+                {"at": self.gas_state.get("lastResetAt"), "from": self.gas_state.get("lastResetFrom"),
+                 "to": self.gas_state.get("lastResetTo")}
+                if self.gas_state.get("lastResetAt") else None
+            ),
+            "backfill": (self.db.get_kv("gas_backfill") or {}).get(ent) if ent else None,
+        }
+        if not ent:
+            return out
+        out["readings"] = self.db.gas_reading_bounds(ent)
+        out.update(gas.summarize(self._gas_series(now), now, billing_day=billing_day, week_start=week_start,
+                                 known_until=self._gas_known_until()))
+        return out
+
+    def gas_summary_safe(self, now: datetime | None = None) -> dict[str, Any]:
+        """상태 API 용: 가스 집계 오류가 전체 상태 화면을 막지 않도록 격리."""
+        try:
+            return self.gas_summary(now)
+        except Exception as err:
+            _LOGGER.exception("도시가스 사용량 집계 실패")
+            return {"entity": self.gas_entity or None, "error": str(err)[:200], "live": self.gas_live}
+
+    def gas_usage_history(self, now: datetime | None = None, *, days: int = 14, weeks: int = 8,
+                          months: int = 12) -> dict[str, Any]:
+        now = now or datetime.now(tz=KST)
+        series = self._gas_series(now)
+        kw = {
+            "billing_day": int(self.settings.get("gasBillingDay") or 1),
+            "week_start": int(self.settings.get("gasWeekStart") or 0),
+            "known_until": self._gas_known_until(),
+        }
+        return {
+            "summary": self.gas_summary(now),
+            "daily": gas.history(series, now, "day", days, **kw),
+            "weekly": gas.history(series, now, "week", weeks, **kw),
+            "monthly": gas.history(series, now, "month", months, **kw),
+        }
+
+    def gas_report_context(self, now: datetime, heating_minutes: float | None) -> dict[str, Any] | None:
+        """일일 리포트용: 최근 24h/어제/이번 달 사용량 + 보일러 가동 1시간당 사용량 (온수·조리 포함)."""
+        if not self.gas_entity:
+            return None
+        s = self.gas_summary(now)
+        last24 = self._gas_series(now).usage(now - timedelta(hours=24), now, now, self._gas_known_until())
+        if last24["usage"] is None:
+            return None
+        hours = (heating_minutes or 0.0) / 60.0
+        return {
+            "unit": s["unit"],
+            "last24hM3": last24["usage"],
+            "last24hEstimated": last24["estimated"],
+            "yesterdayM3": s["yesterday"]["usage"],
+            "thisMonthLabel": s["thisMonth"]["label"],
+            "thisMonthM3": s["thisMonth"]["usage"],
+            "lastMonthM3": s["lastMonth"]["usage"],
+            "billingDay": s["billingDay"],
+            "m3PerHeatingHour": round(last24["usage"] / hours, 3) if hours >= 0.5 else None,
+        }
 
     # ------------------------------------------------------------------ 공통 유틸
     @property
@@ -2880,6 +3151,10 @@ def create_app(
                         # run_control_cycle 내부에서 로깅·연속 실패 집계·경보 처리 완료
                         pass
                     try:
+                        await engine.sample_gas_meter()
+                    except Exception:
+                        _LOGGER.exception("도시가스 계량값 판독 실패")
+                    try:
                         engine.maybe_start_daily_report()
                     except Exception:  # noqa: BLE001
                         _LOGGER.exception("일일 리포트 예약 확인 실패")
@@ -3056,6 +3331,7 @@ def create_app(
             "haConnected": engine.ha.is_configured,
             "tokenSource": getattr(engine.ha, "token_source", "mock"),
             "haLastError": getattr(engine.ha, "last_error", None),
+            "googleApiKeyConfigured": engine.gemini_key_configured,
             "floorConfigured": engine.floor_configured,
             "masterFloorTemp": master_floor,
             "outdoorTemp": outdoor_temp,
@@ -3082,6 +3358,7 @@ def create_app(
             "thermalLagProfiles": engine.lag_profiles,
             "comfort": engine.comfort_analysis(now_kst),
             "dailyReportLast": engine.db.get_kv("daily_report_last"),
+            "gas": engine.gas_summary_safe(now_kst),
         }
 
     @app.get("/api/v1/ha/entities")
@@ -3253,14 +3530,27 @@ def create_app(
                 status_code=409,
                 detail="마스터 바닥 온도 센서를 설정해야 실제 보일러 제어(LIVE)로 전환할 수 있습니다.",
             )
+        if "gasUsageEntity" in patch:
+            patch["gasUsageEntity"] = patch["gasUsageEntity"].strip()
         async with engine.cycle_lock:
             was_dry = bool(engine.settings["dryRun"])
+            was_google = engine.google_api_enabled
+            prev_gas = engine.gas_entity
             engine.settings.update(patch)
             if "weatherLocation" in patch and hasattr(engine.weather_client, "set_location"):
                 engine.weather_client.set_location(patch["weatherLocation"])
+            if "googleApiEnabled" in patch:
+                engine.apply_google_api_enabled()
             engine.db.set_kv("settings", engine.settings)
+            if engine.gas_entity != prev_gas:
+                engine.reset_gas_tracking()
+                _LOGGER.info("도시가스 사용량 센서 변경: %s -> %s", prev_gas or "(없음)", engine.gas_entity or "(사용 안 함)")
+            elif {"gasBillingDay", "gasWeekStart"} & patch.keys():
+                engine._gas_cache = None
         if was_dry != bool(engine.settings["dryRun"]):
             _LOGGER.warning("운전 모드 변경: %s", "LIVE(실제 보일러 제어)" if not engine.settings["dryRun"] else "시험 운전")
+        if "googleApiEnabled" in patch and was_google != engine.google_api_enabled:
+            _LOGGER.info("Google API(Gemini) 사용: %s", "ON" if engine.google_api_enabled else "OFF (외기 폴백·리포트 분석 호출 안 함)")
         return engine.settings
 
     @app.post("/api/v1/preset")
@@ -3340,6 +3630,29 @@ def create_app(
         return {"deleted": n}
 
     # ---------------- 실내 센서 동시 비교 측정 -> 보정값 계산 (적용은 방 PATCH)
+    @app.get("/api/v1/gas/usage")
+    async def get_gas_usage(
+        days: int = Query(14, ge=1, le=62),
+        weeks: int = Query(8, ge=1, le=26),
+        months: int = Query(12, ge=1, le=13),
+    ) -> dict[str, Any]:
+        """도시가스 일간/주간/월간(기준일) 사용량 이력 (오래된 순, 마지막 = 진행 중 기간)."""
+        return engine.gas_usage_history(days=days, weeks=weeks, months=months)
+
+    @app.post("/api/v1/gas/sample")
+    async def sample_gas_now() -> dict[str, Any]:
+        """가스 계량값 지금 1회 판독 (센서 연결 확인용)."""
+        live = await engine.sample_gas_meter()
+        return {"live": live, "summary": engine.gas_summary()}
+
+    @app.post("/api/v1/gas/backfill")
+    async def backfill_gas() -> dict[str, Any]:
+        """HA 이력에서 첫 판독 이전 구간 다시 가져오기 (recorder 보존 기간 안만 가능)."""
+        if not engine.gas_entity:
+            raise HTTPException(status_code=409, detail="도시가스 사용량 센서를 먼저 설정해 주세요.")
+        result = await engine.backfill_gas_history()
+        return {"result": result, "summary": engine.gas_summary()}
+
     @app.post("/api/v1/calibration/room-sensors")
     def calibrate_room_sensors(req: SensorCalibrationRequest) -> dict[str, Any]:
         start, end = _parse_ts(req.start), _parse_ts(req.end)
